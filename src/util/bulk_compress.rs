@@ -501,7 +501,12 @@ fn decompress_single_source_unguarded(
         .with_context(|| format!("Failed to stat '{}'", src_path.display()))?
         .len();
 
-    let demos = if single_worker && detect_archive_format(src_path) == Some(ArchiveFormat::Tfd) {
+    let demos = if single_worker
+        && matches!(
+            detect_archive_format(src_path),
+            Some(ArchiveFormat::Tfd | ArchiveFormat::Dkca)
+        )
+    {
         vec![extract_demo_bytes(src_path, 0)?]
     } else {
         extract_all_demos_st(src_path)?
@@ -973,5 +978,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_compress_and_decompress_support_dkca() {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base_dir = std::env::temp_dir().join(format!(
+            "tf2-bulk-dkca-test-{}-{seq}",
+            std::process::id()
+        ));
+        let compress_dir = base_dir.join("compress");
+        let decompress_dir = base_dir.join("decompress");
+        fs::create_dir_all(&compress_dir).unwrap();
+        fs::create_dir_all(&decompress_dir).unwrap();
+
+        let demo_a = mock_demo_bytes(21);
+        let demo_b = mock_demo_bytes(22);
+        let dkca_a = dkca::compress(&demo_a, 1);
+        let dkca_b = dkca::compress(&demo_b, 1);
+
+        // 1. Bulk compress recompresses .dem.dkca and .dkca into .dem.tfd
+        let c_dem_dkca = compress_dir.join("alpha.dem.dkca");
+        let c_short_dkca = compress_dir.join("beta.dkca");
+        fs::write(&c_dem_dkca, &dkca_a).unwrap();
+        fs::write(&c_short_dkca, &dkca_b).unwrap();
+
+        let compress_progress = BulkCompressProgress::default();
+        run_bulk_compress(&compress_dir, CompressMode::Max, Some(2), &compress_progress, |_| {});
+
+        assert!(compress_progress.error.lock().unwrap().is_none());
+        assert_eq!(compress_progress.total_files.load(Ordering::Relaxed), 2);
+        assert_eq!(compress_progress.compressed_files.load(Ordering::Relaxed), 2);
+        assert_eq!(compress_progress.demos_written.load(Ordering::Relaxed), 2);
+        assert_eq!(compress_progress.failed_files.load(Ordering::Relaxed), 0);
+        assert!(!c_dem_dkca.exists());
+        assert!(!c_short_dkca.exists());
+
+        for (file, expected) in [("alpha.dem.tfd", &demo_a), ("beta.dem.tfd", &demo_b)] {
+            let p = compress_dir.join(file);
+            assert!(p.is_file(), "missing output {file}");
+            let (_, decoded) = crate::util::archive::extract_demo_bytes_st(&p, 0).unwrap();
+            assert_eq!(&decoded, expected, "byte mismatch for {file}");
+        }
+
+        // 2. Bulk decompress (single_worker = true to also exercise multi-thread dkca decode path)
+        let d_dem_dkca = decompress_dir.join("gamma.dem.dkca");
+        let d_short_dkca = decompress_dir.join("delta.dkca");
+        fs::write(&d_dem_dkca, &dkca_a).unwrap();
+        fs::write(&d_short_dkca, &dkca_b).unwrap();
+
+        let decompress_progress = BulkDecompressProgress::default();
+        run_bulk_decompress(&decompress_dir, Some(1), &decompress_progress, |_| {});
+
+        assert!(decompress_progress.error.lock().unwrap().is_none());
+        assert_eq!(decompress_progress.total_files.load(Ordering::Relaxed), 2);
+        assert_eq!(decompress_progress.decompressed_files.load(Ordering::Relaxed), 2);
+        assert_eq!(decompress_progress.demos_written.load(Ordering::Relaxed), 2);
+        assert_eq!(decompress_progress.failed_files.load(Ordering::Relaxed), 0);
+        assert!(!d_dem_dkca.exists());
+        assert!(!d_short_dkca.exists());
+
+        assert_eq!(fs::read(decompress_dir.join("gamma.dem")).unwrap(), demo_a);
+        assert_eq!(fs::read(decompress_dir.join("delta.dem")).unwrap(), demo_b);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

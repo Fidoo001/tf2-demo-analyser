@@ -159,6 +159,7 @@ dependencies = [
  "bzip2",
  "chrono",
  "dem_compress",
+ "dkca",
  "eframe",
  "egui",
  "flate2",
@@ -1124,6 +1125,11 @@ dependencies = [
  "quote",
  "syn 3.0.4",
 ]
+
+[[package]]
+name = "dkca"
+version = "0.1.0"
+source = "git+https://github.com/notreal-diplodocus/tf2-demo-compression-tool#0dbd102a6b84b482563b6730e0ff77fbdcee78b9"
 
 [[package]]
 name = "dlib"

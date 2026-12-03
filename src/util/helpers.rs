@@ -925,6 +925,7 @@ pub fn find_default_tf2_dir_traced(trace: &mut dyn FnMut(String)) -> Option<std:
 pub fn format_sus_demo_filename(original_filename: &str, flags_count: usize) -> String {
     const COMPOUND_SUFFIXES: &[&str] = &[
         ".dem.tfd",
+        ".dem.dkca",
         ".dem.zst",
         ".dem.gz",
         ".dem.bz2",
@@ -2034,6 +2035,8 @@ mod tests {
         assert_eq!(format_sus_demo_filename("match.cp_badlands.dem", 3), "match.cp_badlands(3 flags).dem");
         assert_eq!(format_sus_demo_filename("standalone", 1), "standalone(1 flags).dem");
         assert_eq!(format_sus_demo_filename("demo(scout).dem", 2), "demo(scout)(2 flags).dem");
+        assert_eq!(format_sus_demo_filename("demo.dem.dkca", 5), "demo(5 flags).dem.dkca");
+        assert_eq!(format_sus_demo_filename("demo.dkca", 5), "demo(5 flags).dkca");
     }
 
     #[test]

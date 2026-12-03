@@ -51,6 +51,7 @@ bzip2 = "0.6"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "optimization"] }
 zstd = "0.14"
 dem_compress = { path = "dem_compress", default-features = false }
+dkca = { git = "https://github.com/notreal-diplodocus/tf2-demo-compression-tool" }
 
 eframe = { version = "0.31.1", optional = true }
 egui = { version = "0.31.1", optional = true }

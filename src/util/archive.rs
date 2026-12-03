@@ -1,9 +1,9 @@
 //! On-demand archive inspection and single-demo extraction.
 //!
 //! Supports `.zip`, `.7z`, `.rar`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`,
-//! `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.gz`, `.bz2`, `.xz`, `.zst`, and
-//! `.dem.tfd`/`.tfd` using native crates so no external `7z`, `unrar`, or `zstd`
-//! binary is required on Windows or Linux.
+//! `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.gz`, `.bz2`, `.xz`, `.zst`,
+//! `.dem.tfd`/`.tfd`, and `.dem.dkca`/`.dkca` using native crates so no external
+//! `7z`, `unrar`, or `zstd` binary is required on Windows or Linux.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -18,6 +18,7 @@ use lzma_rust2::XzReader;
 /// File extensions recognized as archives in CLI input and GUI file dialogs.
 pub const ARCHIVE_EXTENSIONS: &[&str] = &[
     "zip", "7z", "rar", "tar", "tgz", "tbz2", "txz", "tzst", "gz", "bz2", "xz", "zst", "tfd",
+    "dkca",
 ];
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +39,7 @@ pub enum ArchiveFormat {
     Xz,
     Zstd,
     Tfd,
+    Dkca,
 }
 
 /// Metadata for a single `.dem` file inside an archive.
@@ -107,6 +109,7 @@ pub fn detect_archive_format(path: &Path) -> Option<ArchiveFormat> {
         "xz" => Some(ArchiveFormat::Xz),
         "zst" => Some(ArchiveFormat::Zstd),
         "tfd" => Some(ArchiveFormat::Tfd),
+        "dkca" => Some(ArchiveFormat::Dkca),
         _ => None,
     }
 }
@@ -118,7 +121,7 @@ pub fn is_archive_path(path: &Path) -> bool {
 
 /// Returns `true` if `path` is a `.dem` file or a supported archive that can hold `.dem` files.
 ///
-/// Single-stream archives (`.gz`, `.bz2`, `.xz`, `.zst`, `.tfd`) only match when their inner
+/// Single-stream archives (`.gz`, `.bz2`, `.xz`, `.zst`, `.tfd`, `.dkca`) only match when their inner
 /// filename looks like a demo (so e.g. `metadata.json.gz` is ignored).
 pub fn is_bulk_scannable_file(path: &Path) -> bool {
     if path
@@ -134,7 +137,8 @@ pub fn is_bulk_scannable_file(path: &Path) -> bool {
             | ArchiveFormat::Bzip2
             | ArchiveFormat::Xz
             | ArchiveFormat::Zstd
-            | ArchiveFormat::Tfd),
+            | ArchiveFormat::Tfd
+            | ArchiveFormat::Dkca),
         ) => single_stream_demo_name(path, fmt).is_some(),
         Some(_) => true,
         None => false,
@@ -239,15 +243,19 @@ fn push_demo_entry(
     });
 }
 
-/// Derives the inner `.dem` filename for single-stream compressed formats (`.dem.gz`, `.dem.zst`, `.dem.tfd`, `.tfd`, etc.).
+/// Derives the inner `.dem` filename for single-stream compressed formats (`.dem.gz`, `.dem.zst`, `.dem.tfd`, `.tfd`, `.dem.dkca`, `.dkca`, etc.).
 pub fn single_stream_demo_name(archive_path: &Path, format: ArchiveFormat) -> Option<String> {
     let name = archive_path.file_name()?.to_string_lossy();
     let lower = name.to_ascii_lowercase();
-    if format == ArchiveFormat::Tfd {
-        if !lower.ends_with(".tfd") {
+    if let Some(demo_ext) = match format {
+        ArchiveFormat::Tfd => Some(".tfd"),
+        ArchiveFormat::Dkca => Some(".dkca"),
+        _ => None,
+    } {
+        if !lower.ends_with(demo_ext) {
             return None;
         }
-        let inner_len = name.len().checked_sub(4)?;
+        let inner_len = name.len().checked_sub(demo_ext.len())?;
         let inner = &name[..inner_len];
         if inner.is_empty() || inner.starts_with("._") || inner == "." || inner == ".." {
             return None;
@@ -431,6 +439,27 @@ pub fn list_demos_in_archive(archive_path: &Path) -> Result<Vec<ArchiveDemoEntry
                 push_demo_entry(&mut entries, 0, raw_name, uncompressed_size);
             }
         }
+        ArchiveFormat::Dkca => {
+            if let Some(raw_name) = single_stream_demo_name(archive_path, format) {
+                let mut hdr = [0u8; 17];
+                let mut file = File::open(archive_path)
+                    .with_context(|| format!("Failed to open dkca '{}'", archive_path.display()))?;
+                let mut filled = 0usize;
+                while filled < hdr.len() {
+                    let n = file.read(&mut hdr[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                let uncompressed_size = if filled >= 17 && &hdr[..4] == b"DKCA" {
+                    Some(u64::from_le_bytes(hdr[5..13].try_into().unwrap()))
+                } else {
+                    None
+                };
+                push_demo_entry(&mut entries, 0, raw_name, uncompressed_size);
+            }
+        }
     }
 
     Ok(entries)
@@ -444,7 +473,7 @@ pub fn extract_demo_bytes(
     extract_demo_bytes_inner(archive_path, demo_index, true)
 }
 
-/// Same as [`extract_demo_bytes`], but forces single-threaded decompression for `.tfd` files
+/// Same as [`extract_demo_bytes`], but forces single-threaded decompression for `.tfd` and `.dkca` files
 /// so multi-threaded bulk workers do not oversubscribe CPU threads.
 pub fn extract_demo_bytes_st(
     archive_path: &Path,
@@ -456,7 +485,7 @@ pub fn extract_demo_bytes_st(
 fn extract_demo_bytes_inner(
     archive_path: &Path,
     demo_index: usize,
-    parallel_tfd: bool,
+    parallel_codec: bool,
 ) -> Result<(ArchiveDemoEntry, Vec<u8>)> {
     let format = detect_archive_format(archive_path)
         .ok_or_else(|| anyhow!("Unsupported archive format: '{}'", archive_path.display()))?;
@@ -563,12 +592,24 @@ fn extract_demo_bytes_inner(
         ArchiveFormat::Tfd => {
             let raw = fs::read(archive_path)
                 .with_context(|| format!("Failed to read tfd '{}'", archive_path.display()))?;
-            if parallel_tfd {
+            if parallel_codec {
                 dem_compress::decompress_mt(&raw)
             } else {
                 dem_compress::decompress(&raw)
             }
             .with_context(|| format!("Failed to decompress '{}'", archive_path.display()))?
+        }
+        ArchiveFormat::Dkca => {
+            let raw = fs::read(archive_path)
+                .with_context(|| format!("Failed to read dkca '{}'", archive_path.display()))?;
+            let threads = if parallel_codec && cfg!(feature = "parallel") {
+                num_cpus::get_physical().min(num_cpus::get()).max(1)
+            } else {
+                1
+            };
+            dkca::decompress(&raw, threads)
+                .map_err(|e| anyhow!("{e}"))
+                .with_context(|| format!("Failed to decompress '{}'", archive_path.display()))?
         }
     };
 
@@ -576,7 +617,7 @@ fn extract_demo_bytes_inner(
 }
 
 /// Extracts every `.dem` entry from `archive_path` in a single pass using single-threaded
-/// `.tfd` decompression (suitable for multi-threaded bulk scan and recompression workers).
+/// `.tfd`/`.dkca` decompression (suitable for multi-threaded bulk scan and recompression workers).
 pub fn extract_all_demos_st(archive_path: &Path) -> Result<Vec<(ArchiveDemoEntry, Vec<u8>)>> {
     let format = detect_archive_format(archive_path)
         .ok_or_else(|| anyhow!("Unsupported archive format: '{}'", archive_path.display()))?;
@@ -590,7 +631,8 @@ pub fn extract_all_demos_st(archive_path: &Path) -> Result<Vec<(ArchiveDemoEntry
         | ArchiveFormat::Bzip2
         | ArchiveFormat::Xz
         | ArchiveFormat::Zstd
-        | ArchiveFormat::Tfd => Ok(vec![extract_demo_bytes_st(archive_path, 0)?]),
+        | ArchiveFormat::Tfd
+        | ArchiveFormat::Dkca => Ok(vec![extract_demo_bytes_st(archive_path, 0)?]),
         ArchiveFormat::Zip => {
             let file = BufReader::new(
                 File::open(archive_path)
@@ -726,13 +768,20 @@ mod tests {
         assert_eq!(detect_archive_format(Path::new("a.dem.zst")), Some(ArchiveFormat::Zstd));
         assert_eq!(detect_archive_format(Path::new("a.dem.tfd")), Some(ArchiveFormat::Tfd));
         assert_eq!(detect_archive_format(Path::new("a.tfd")), Some(ArchiveFormat::Tfd));
+        assert_eq!(detect_archive_format(Path::new("a.dem.dkca")), Some(ArchiveFormat::Dkca));
+        assert_eq!(detect_archive_format(Path::new("a.dkca")), Some(ArchiveFormat::Dkca));
+        assert_eq!(detect_archive_format(Path::new("a.DKCA")), Some(ArchiveFormat::Dkca));
         assert_eq!(detect_archive_format(Path::new("a.dem")), None);
 
         assert!(is_bulk_scannable_file(Path::new("match.dem")));
         assert!(is_bulk_scannable_file(Path::new("match.dem.zst")));
         assert!(is_bulk_scannable_file(Path::new("match.dem.tfd")));
         assert!(is_bulk_scannable_file(Path::new("match.tfd")));
+        assert!(is_bulk_scannable_file(Path::new("match.dem.dkca")));
+        assert!(is_bulk_scannable_file(Path::new("match.dkca")));
         assert!(is_bulk_scannable_file(Path::new("bundle.zip")));
+        assert!(!is_bulk_scannable_file(Path::new("._match.dkca")));
+        assert!(!is_bulk_scannable_file(Path::new(".dkca")));
         assert!(!is_bulk_scannable_file(Path::new("metadata.json.zst")));
         assert!(!is_bulk_scannable_file(Path::new("notes.jsonl")));
 
@@ -985,6 +1034,54 @@ mod tests {
         }
         assert!(!temp_path.exists());
         assert!(!temp_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dkca_single_and_short_extension() {
+        let dir = unique_test_dir("dkca");
+        let mut mock_demo = vec![0u8; 1072];
+        mock_demo[0..8].copy_from_slice(b"HL2DEMO\0");
+        mock_demo[8..12].copy_from_slice(&4i32.to_le_bytes());
+        mock_demo[12..16].copy_from_slice(&24i32.to_le_bytes());
+        mock_demo.push(3); // synctick
+        mock_demo.extend_from_slice(&1i32.to_le_bytes());
+        mock_demo.push(0);
+        mock_demo.push(7); // stop
+
+        let compressed = dkca::compress(&mock_demo, 1);
+
+        let dem_dkca_path = dir.join("solo.dem.dkca");
+        fs::write(&dem_dkca_path, &compressed).unwrap();
+        let entries = list_demos_in_archive(&dem_dkca_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file_name, "solo.dem");
+        assert_eq!(entries[0].uncompressed_size, Some(mock_demo.len() as u64));
+        assert_eq!(extract_demo_bytes(&dem_dkca_path, 0).unwrap().1, mock_demo);
+        assert_eq!(extract_demo_bytes_st(&dem_dkca_path, 0).unwrap().1, mock_demo);
+        assert_eq!(extract_all_demos_st(&dem_dkca_path).unwrap()[0].1, mock_demo);
+
+        let short_dkca_path = dir.join("short.dkca");
+        fs::write(&short_dkca_path, &compressed).unwrap();
+        let short_entries = list_demos_in_archive(&short_dkca_path).unwrap();
+        assert_eq!(short_entries.len(), 1);
+        assert_eq!(short_entries[0].file_name, "short.dem");
+        assert_eq!(short_entries[0].uncompressed_size, Some(mock_demo.len() as u64));
+        let temp_path;
+        let temp_dir;
+        {
+            let tmp = extract_demo_to_temp(&short_dkca_path, 0).unwrap();
+            assert_eq!(fs::read(&tmp.path).unwrap(), mock_demo);
+            temp_path = tmp.path.clone();
+            temp_dir = tmp.dir.clone();
+        }
+        assert!(!temp_path.exists());
+        assert!(!temp_dir.exists());
+
+        let corrupt_dkca_path = dir.join("corrupt.dkca");
+        fs::write(&corrupt_dkca_path, b"not a dkca archive").unwrap();
+        assert!(extract_demo_bytes(&corrupt_dkca_path, 0).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
