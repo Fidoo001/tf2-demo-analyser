@@ -152,12 +152,13 @@ dependencies = [
 
 [[package]]
 name = "analysis-template"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "bitbuffer",
  "bzip2",
  "chrono",
+ "dem_compress",
  "eframe",
  "egui",
  "flate2",
@@ -184,6 +185,7 @@ dependencies = [
  "web-time",
  "winres",
  "zip",
+ "zstd",
 ]
 
 [[package]]
@@ -1060,6 +1062,17 @@ name = "deflate64"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
+
+[[package]]
+name = "dem_compress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitbuffer",
+ "rayon",
+ "tf-demo-parser",
+ "zstd",
+]
 
 [[package]]
 name = "digest"
@@ -5425,6 +5438,34 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
 
 [[package]]
 name = "zune-core"
