@@ -5009,6 +5009,12 @@ impl Gui {
 
         // Render sub-windows
         self.header_window.ui(ctx);
+        if let Some(steam_id) = self.header_window.playerlist_request.take() {
+            if let Some(path) = &self.file {
+                self.header_window.is_open = false;
+                self.playerlist_window.open_for_player(path, steam_id);
+            }
+        }
         #[cfg(feature = "tf2bd")]
         let (tags, can_mark) = (self.tf2bd.tags(), self.tf2bd.enabled());
         #[cfg(not(feature = "tf2bd"))]
