@@ -4781,12 +4781,7 @@ impl Gui {
                 // recording date: shown right-aligned on the file name row
                 let right_edge = ui.ctx().screen_rect().max.x - 8.0;
                 let width = (right_edge - ui.cursor().min.x).max(50.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.heading(name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.recording_date.show(ui);
-                    });
-                });
+                self.recording_date.show_filename_row(ui, &name, width);
                 if let Some((arc_path, entries, idx)) = self.archive_context.clone() {
                     ui.horizontal(|ui| {
                         let arc_name = arc_path

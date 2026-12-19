@@ -174,6 +174,21 @@ impl LiveScanGate {
         self.handover().take()
     }
 
+    /// Live scanner: inspects the pending rescan (if any) and takes it only when `pred` returns `true`.
+    pub fn take_rescan_if(&self, pred: impl FnOnce(&RescanResult) -> bool) -> Option<RescanResult> {
+        let mut guard = self.handover();
+        if guard.as_ref().is_some_and(pred) {
+            guard.take()
+        } else {
+            None
+        }
+    }
+
+    /// Live scanner: returns the path of the pending rescan (if any) without consuming it.
+    pub fn peek_rescan_path(&self) -> Option<PathBuf> {
+        self.handover().as_ref().map(|r| r.demo_path.clone())
+    }
+
     fn handover(&self) -> MutexGuard<'_, Option<RescanResult>> {
         self.handover.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -475,6 +490,24 @@ mod tests {
         assert!(gate.try_begin_live_scan().is_some());
         assert_eq!(gate.take_rescan().unwrap().analysed_until, 10);
         assert!(gate.take_rescan().is_none());
+    }
+
+    #[test]
+    fn test_take_rescan_if_and_peek_rescan_path() {
+        let gate = Arc::new(LiveScanGate::default());
+        assert!(gate.peek_rescan_path().is_none());
+
+        let guard = gate.begin_rescan();
+        guard.finish(rescan_result(vec![detection(5, 1, "a")], 42));
+
+        assert_eq!(gate.peek_rescan_path().as_deref(), Some(Path::new("live.dem")));
+        // Non-matching predicate leaves the handover intact
+        assert!(gate.take_rescan_if(|r| r.demo_path == Path::new("other.dem")).is_none());
+        assert_eq!(gate.peek_rescan_path().as_deref(), Some(Path::new("live.dem")));
+        // Matching predicate consumes it
+        let taken = gate.take_rescan_if(|r| r.demo_path == Path::new("live.dem")).unwrap();
+        assert_eq!(taken.analysed_until, 42);
+        assert!(gate.peek_rescan_path().is_none());
     }
 
     #[test]
