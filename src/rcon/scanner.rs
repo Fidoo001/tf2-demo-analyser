@@ -200,6 +200,7 @@ pub enum RealTimeScanEvent {
         /// `LiveScanGate::epoch` when the scan started: the results are outdated by a manual rescan
         /// that finished after that.
         epoch: u64,
+        revision: u64,
     },
     RconStatus(String),
     RconConnected(bool),
@@ -1132,12 +1133,31 @@ fn verify_rcon_console(rcon_client: &mut RconClient) {
     );
 }
 
+/// Publish enabled states, thresholds and filtering together so a scan sees a single revision.
+#[derive(Default)]
+pub struct LiveSettings {
+    pub revision: u64,
+    pub algos: HashMap<String, bool>,
+    pub params: HashMap<String, Parameters>,
+}
+
+impl LiveSettings {
+    pub fn update(&mut self, algos: HashMap<String, bool>, mut params: HashMap<String, Parameters>) {
+        params.retain(|name, _| name == "general_settings" || algos.get(name) == Some(&true));
+        params.insert("general_settings".into(), GeneralSettings::from_config(&params).to_parameters());
+        if self.algos != algos || self.params != params {
+            self.revision += 1;
+            self.algos = algos;
+            self.params = params;
+        }
+    }
+}
+
 /// Background worker managing real-time demo detection, death tracking, scanning, and RCON notifications.
 pub struct RealTimeScanner {
     enabled: Arc<AtomicBool>,
     config: Arc<Mutex<RealTimeScanConfig>>,
-    algos: Arc<Mutex<std::collections::HashMap<String, bool>>>,
-    params: Arc<Mutex<std::collections::HashMap<String, Parameters>>>,
+    settings: Arc<Mutex<LiveSettings>>,
     reported_ids: Arc<Mutex<HashSet<u64>>>,
     /// Players announced in party chat when they are on the server: steam id → their tags
     /// (e.g. attributes from TF2BD playerlists).
@@ -1151,8 +1171,7 @@ impl RealTimeScanner {
     pub fn new(
         enabled: Arc<AtomicBool>,
         config: Arc<Mutex<RealTimeScanConfig>>,
-        algos: Arc<Mutex<std::collections::HashMap<String, bool>>>,
-        params: Arc<Mutex<std::collections::HashMap<String, Parameters>>>,
+        settings: Arc<Mutex<LiveSettings>>,
         reported_ids: Arc<Mutex<HashSet<u64>>>,
         tagged_players: Arc<Mutex<std::collections::HashMap<u64, String>>>,
         gate: Arc<LiveScanGate>,
@@ -1161,8 +1180,7 @@ impl RealTimeScanner {
         Self {
             enabled,
             config,
-            algos,
-            params,
+            settings,
             reported_ids,
             tagged_players,
             gate,
@@ -1185,7 +1203,7 @@ impl RealTimeScanner {
                 if let Err(e) = rcon_client.send_command("con_logfile console.log") {
                     debug_log!("[Live Scanner] Sending con_logfile failed: {e}");
                 }
-                if crate::util::debug_log::enabled() && rcon_client.is_connected() {
+                if crate::util::debug_log::diagnostics_enabled() && rcon_client.is_connected() {
                     verify_rcon_console(rcon_client);
                 }
                 let _ = self.tx.send(RealTimeScanEvent::RconStatus("Connected ✓".to_string()));
@@ -1300,6 +1318,11 @@ impl RealTimeScanner {
         }) else {
             return;
         };
+        let general_settings = {
+            let saved = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            if rescan.revision != saved.revision { return; }
+            GeneralSettings::from_config(&saved.params)
+        };
         if !same_demo_path(&rescan.demo_path, demo_path) {
             return;
         }
@@ -1329,10 +1352,6 @@ impl RealTimeScanner {
             pending_vote_lines.extend(vote_lines);
         }
 
-        let general_settings = {
-            let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
-            GeneralSettings::from_config(&p_map)
-        };
         let filtered = general_settings.filter_detections(&live_progress.raw_detections);
         alert_queue.sync_detections(
             &filtered,
@@ -1508,6 +1527,12 @@ impl RealTimeScanner {
             } else {
                 vote_notifier = None;
                 pending_vote_lines.clear();
+            }
+            let revision = self.settings.lock().unwrap_or_else(|e| e.into_inner()).revision;
+            if live_progress.use_revision(revision) {
+                // Invalidate queued provisional alerts, preserving already sent notifications.
+                alert_queue.clear_pending();
+                debug_log!("[Live Scanner] Updated settings, next scan starts at tick 0");
             }
             if !cfg.party_chat_alerts {
                 alert_queue.clear_pending();
@@ -1908,19 +1933,18 @@ impl RealTimeScanner {
                     }
                 };
 
-                let general_settings = {
-                    let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
-                    GeneralSettings::from_config(&p_map)
-                };
-
-                let (mut algorithms, votes_enabled_by_user) = {
-                    let a_map = self.algos.lock().unwrap_or_else(|e| e.into_inner());
-                    let p_map = self.params.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut algorithms, votes_enabled_by_user, general_settings, revision) = {
+                    let saved = self.settings.lock().unwrap_or_else(|e| e.into_inner());
                     (
-                        build_configured_algorithms(&a_map, &p_map),
-                        a_map.get(VOTE_ALGORITHM).copied().unwrap_or(false),
+                        build_configured_algorithms(&saved.algos, &saved.params),
+                        saved.algos.get(VOTE_ALGORITHM).copied().unwrap_or(false),
+                        GeneralSettings::from_config(&saved.params),
+                        saved.revision,
                     )
                 };
+                if live_progress.use_revision(revision) {
+                    alert_queue.clear_pending();
+                }
                 if vote_notifier.is_some() {
                     ensure_vote_algorithm(&mut algorithms);
                 }
@@ -1946,6 +1970,7 @@ impl RealTimeScanner {
                     pending_vote_lines.clear();
                     vote_notifier = cfg.vote_notifications.then(VoteNotifier::new);
                 }
+                live_progress.use_revision(revision);
                 let from_tick = live_progress.next_start_tick(&algorithm_names);
 
                 println!(
@@ -1979,6 +2004,11 @@ impl RealTimeScanner {
                             .or_else(|| panic.downcast_ref::<String>().cloned())
                             .unwrap_or_else(|| "unknown error".to_string())
                     ),
+                }
+                if self.settings.lock().unwrap_or_else(|e| e.into_inner()).revision != revision {
+                    debug_log!("[Live Scanner] Discarded results from outdated settings");
+                    scan_pending = true;
+                    continue;
                 }
                 if let Ok(Ok(mut analyser)) = scan_res {
                     // Still in the signon data: the next scan starts from the beginning again
@@ -2059,6 +2089,7 @@ impl RealTimeScanner {
                         new_notifications,
                         alerts_sent,
                         epoch: scan_epoch,
+                        revision,
                     });
                 }
 
@@ -2082,6 +2113,30 @@ impl RealTimeScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_revision_only_changes_for_scan_inputs() {
+        let mut settings = LiveSettings::default();
+        let mut enabled = HashMap::from([("example".to_string(), true)]);
+        let mut params = HashMap::from([
+            ("general_settings".into(), GeneralSettings::default().to_parameters()),
+            ("example".into(), Parameters::from([("min_hits".into(), Parameter::Int(3))])),
+        ]);
+        settings.update(enabled.clone(), params.clone());
+        let first = settings.revision;
+        params.get_mut("general_settings").unwrap().insert("ui_scale".into(), Parameter::Int(150));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first);
+        params.get_mut("example").unwrap().insert("min_hits".into(), Parameter::Int(8));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first + 1);
+        params.get_mut("general_settings").unwrap().insert("sliding_window_ticks".into(), Parameter::Int(50));
+        settings.update(enabled.clone(), params.clone());
+        assert_eq!(settings.revision, first + 2);
+        enabled.insert("example".into(), false);
+        settings.update(enabled, params);
+        assert_eq!(settings.revision, first + 3);
+    }
 
     #[test]
     fn test_strip_console_timestamp() {

@@ -50,6 +50,8 @@ pub fn demo_recorder_id(analyser: &CheatAnalyser) -> Option<u64> {
 /// algorithms on the part recorded since the last one; their detections are added to these.
 #[derive(Default)]
 pub struct LiveScanProgress {
+    /// Revision of the saved Live settings that produced the accumulated detections.
+    pub revision: u64,
     /// Last tick analysed by the previous scan.
     pub analysed_until: Option<u32>,
     /// Demo size at the previous scan, a smaller file means the recording was restarted.
@@ -61,6 +63,13 @@ pub struct LiveScanProgress {
 }
 
 impl LiveScanProgress {
+    /// A threshold change matters even if the enabled algorithm names stay the same.
+    pub fn use_revision(&mut self, revision: u64) -> bool {
+        if self.revision == revision { return false; }
+        *self = Self { revision, ..Self::default() };
+        true
+    }
+
     /// Tick the next scan takes over from: the detections from here on are the new scan's. Every
     /// algorithm starts its own `live_warmup_ticks()` earlier, so it has the history it needs.
     pub fn next_start_tick(&self, algorithm_names: &[String]) -> u32 {
@@ -102,6 +111,7 @@ impl LiveScanProgress {
     /// Continues from a manual analysis of the whole demo: its detections replace everything found
     /// so far (the next scans only add to them) and the next scan starts where it ended.
     pub fn adopt_rescan(&mut self, rescan: RescanResult) {
+        self.revision = rescan.revision;
         self.analysed_until = Some(rescan.analysed_until);
         self.analysed_bytes = rescan.analysed_bytes;
         self.algorithm_names = rescan.algorithm_names;
@@ -121,6 +131,7 @@ impl LiveScanProgress {
 
 /// What a manual analysis of the whole demo hands over to the live scanner.
 pub struct RescanResult {
+    pub revision: u64,
     pub demo_path: PathBuf,
     /// Detections before the sliding window filter.
     pub detections: Vec<Detection>,
@@ -238,14 +249,15 @@ impl Drop for RescanGuard {
 
 /// A manual analysis of the whole demo that is being recorded and scanned live.
 pub struct LiveRescan {
+    revision: u64,
     guard: RescanGuard,
     /// Algorithm that only runs for the live scanner's notifications and is not part of the results.
     hidden_algorithm: Option<String>,
 }
 
 impl LiveRescan {
-    pub fn new(guard: RescanGuard, hidden_algorithm: Option<String>) -> Self {
-        Self { guard, hidden_algorithm }
+    pub fn new(guard: RescanGuard, hidden_algorithm: Option<String>, revision: u64) -> Self {
+        Self { guard, hidden_algorithm, revision }
     }
 
     /// Analyses the demo in its current state once the running live scan has finished. The live
@@ -270,6 +282,7 @@ impl LiveRescan {
 
         let mut analyser = analyse_bytes_from_tick_with_threads(&bytes, algorithms, 0, max_threads)?;
         let result = RescanResult {
+            revision: self.revision,
             demo_path: file.to_path_buf(),
             detections: analyser
                 .detections
@@ -303,6 +316,17 @@ mod tests {
 
     fn ticks(detections: &[Detection], algorithm: &str) -> Vec<u32> {
         detections.iter().filter(|d| d.algorithm == algorithm).map(|d| d.tick).collect()
+    }
+
+    #[test]
+    fn changed_thresholds_restart_with_unchanged_names() {
+        let mut progress = LiveScanProgress::default();
+        progress.adopt_rescan(rescan_result(vec![detection(15, 123, "a")], 2000));
+        assert!(!progress.use_revision(0));
+        assert!(progress.next_start_tick(&["a".into()]) > 0);
+        assert!(progress.use_revision(1));
+        assert!(progress.raw_detections.is_empty());
+        assert_eq!(progress.next_start_tick(&["a".into()]),0);
     }
 
     #[test]
@@ -406,6 +430,7 @@ mod tests {
 
     fn rescan_result(detections: Vec<Detection>, analysed_until: u32) -> RescanResult {
         RescanResult {
+            revision: 0,
             demo_path: PathBuf::from("live.dem"),
             detections,
             analysed_until,

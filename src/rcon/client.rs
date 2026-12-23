@@ -238,7 +238,7 @@ impl RconClient {
                     return Err(err);
                 }
                 Ok(Some((id, packet_type, body))) => {
-                    debug_log!("[RCON] Auth reply packet: id={id} type={packet_type} body={body:?}");
+                    debug_log!("[RCON] Auth reply packet: id={id} type={packet_type} bytes={}", body.len());
                     if packet_type == SERVERDATA_AUTH_RESPONSE {
                         if id == -1 {
                             let err = "RCON authentication failed: invalid password".to_string();
